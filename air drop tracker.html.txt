@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Air Drawing Canvas</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #121212;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            color: #ffffff;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+        }
+
+        #container {
+            position: relative;
+            width: 800px;
+            height: 600px;
+            box-shadow: 0 0 30px rgba(0, 0, 0, 0.7);
+            border-radius: 12px;
+            overflow: hidden;
+        }
+
+        /* Mirror the video and canvas for natural drawing experience */
+        video, canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 800px;
+            height: 600px;
+            transform: rotateY(180deg);
+        }
+
+        video {
+            opacity: 1; /* Subdued background video */
+            z-index: 1;
+            object-fit: cover;
+        }
+
+        #canvas {
+            z-index: 2;
+            background: transparent;
+        }
+
+        #controls {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 10;
+            background: rgba(30, 30, 30, 0.85);
+            padding: 15px 25px;
+            border-radius: 30px;
+            display: flex;
+            gap: 20px;
+            align-items: center;
+            backdrop-filter: blur(10px);
+            box-shadow: 0 4px 20px rgba(0,0,0,0.5);
+            border: 1px solid rgba(255,255,255,0.1);
+        }
+
+        .control-group {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        label {
+            font-size: 14px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            user-select: none;
+        }
+
+        input[type="color"] {
+            border: none;
+            width: 40px;
+            height: 40px;
+            border-radius: 50%;
+            cursor: pointer;
+            background: none;
+        }
+
+        input[type="range"] {
+            accent-color: #00ffcc;
+            cursor: pointer;
+        }
+
+        #status {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            z-index: 10;
+            background: rgba(0, 0, 0, 0.6);
+            padding: 8px 15px;
+            border-radius: 20px;
+            font-weight: bold;
+            letter-spacing: 1px;
+            border-left: 4px solid #fff;
+        }
+
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            z-index: 20;
+            font-size: 24px;
+            background: rgba(0,0,0,0.8);
+            padding: 20px 40px;
+            border-radius: 10px;
+            border: 1px solid #333;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loading">Loading Tracking Models...</div>
+
+    <div id="status">STATUS: INITIALIZING</div>
+
+    <div id="container">
+        <video id="webcam" autoplay playsinline></video>
+        <canvas id="canvas" width="800" height="600"></canvas>
+        
+        <div id="controls">
+            <div class="control-group">
+                <label for="colorPicker">Color</label>
+                <input type="color" id="colorPicker" value="#00ffcc">
+            </div>
+            <div class="control-group">
+                <label for="brushSize">Size</label>
+                <input type="range" id="brushSize" min="5" max="30" value="10">
+            </div>
+            <button id="clearBtn" style="background: #ff3366; color: white; border: none; padding: 8px 15px; border-radius: 15px; cursor: pointer; font-weight: bold;">Clear Screen</button>
+        </div>
+    </div>
+
+    <script>
+        const videoElement = document.getElementById('webcam');
+        const canvasElement = document.getElementById('canvas');
+        const ctx = canvasElement.getContext('2d');
+        const statusElement = document.getElementById('status');
+        const loadingElement = document.getElementById('loading');
+        
+        // UI Controls
+        const colorPicker = document.getElementById('colorPicker');
+        const brushSize = document.getElementById('brushSize');
+        const clearBtn = document.getElementById('clearBtn');
+
+        let lastX = null;
+        let lastY = null;
+
+        // Configuration states
+        const STATUS_MODES = {
+            DRAW: { text: 'DRAWING', color: '#00ffcc' },
+            ERASE: { text: 'ERASING', color: '#ff3366' },
+            PAUSE: { text: 'PAUSED', color: '#ffcc00' },
+            NONE: { text: 'NO HAND DETECTED', color: '#777777' }
+        };
+
+        function updateStatus(mode) {
+            statusElement.innerText = `STATUS: ${mode.text}`;
+            statusElement.style.borderLeftColor = mode.color;
+        }
+
+        // Check distance between two points
+        function getDistance(p1, p2) {
+            return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+        }
+
+        // Analyze hand posture based on landmarks
+        function detectGesture(landmarks) {
+            // Landmarks shortcuts
+            const thumbTip = landmarks[4];
+            const indexTip = landmarks[8];
+            const indexPip = landmarks[6];
+            const middleTip = landmarks[12];
+            const middlePip = landmarks[10];
+            const ringTip = landmarks[16];
+            const ringPip = landmarks[14];
+            const pinkyTip = landmarks[20];
+            const pinkyPip = landmarks[18];
+            const wrist = landmarks[0];
+
+            // Check if fingers are extended (y coordinate is lower near the top of the screen)
+            const indexExtended = indexTip.y < indexPip.y;
+            const middleExtended = middleTip.y < middlePip.y;
+            const ringExtended = ringTip.y < ringPip.y;
+            const pinkyExtended = pinkyTip.y < pinkyPip.y;
+
+            // Count extended fingers (excluding thumb for simplicity)
+            const extendedCount = [indexExtended, middleExtended, ringExtended, pinkyExtended].filter(Boolean).length;
+
+            // 1. Open Palm = Erase (All fingers extended)
+            if (extendedCount >= 3) {
+                return 'ERASE';
+            }
+            
+            // 2. Closed Fist = Pause (No fingers extended, tips close to wrist/pip joints)
+            if (extendedCount === 0) {
+                return 'PAUSE';
+            }
+
+            // 3. One finger (Index) Extended = Draw
+            if (indexExtended && !middleExtended && !ringExtended) {
+                return 'DRAW';
+            }
+
+            return 'PAUSE'; // Default fallback safety
+        }
+
+        function onResults(results) {
+            // Hide loading overlay once tracking starts
+            if (loadingElement) {
+                loadingElement.remove();
+            }
+
+            if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+                updateStatus(STATUS_MODES.NONE);
+                lastX = null;
+                lastY = null;
+                return;
+            }
+
+            const landmarks = results.multiHandLandmarks[0];
+            const gesture = detectGesture(landmarks);
+            
+            // Get index finger tip coordinates mapped to canvas size
+            // Note: landmarks are normalized (0 to 1)
+            const indexTip = landmarks[8];
+            const x = indexTip.x * canvasElement.width;
+            const y = indexTip.y * canvasElement.height;
+
+            if (gesture === 'DRAW') {
